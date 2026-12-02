@@ -1,51 +1,94 @@
 import express from "express";
+import cors from "cors";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
-import { connectDatabase } from "./db.js";
 import { config } from "./config.js";
+import { connectDatabase } from "./db.js";
 import { createScholarshipMcpServer } from "./mcp/server.js";
+import { Scholarship } from "./models/Scholarship.js";
+import { SavedScholarship } from "./models/savedScolarship.js";
+import { ResearchNote } from "./models/researchNote.js";
 
 const app = express();
 
-// Mapa para rastrear las sesiones activas: sessionId -> { transport, server }
-const sessions = new Map();
+app.use(cors());
+app.use(express.json());
 
-// Endpoint SSE
-app.get("/sse", async (req, res) => {
-  // 1. Creamos una instancia fresca de McpServer para esta conexión específica
-  const server = createScholarshipMcpServer();
-  const transport = new SSEServerTransport("/messages", res);
+// --- RUTAS REST PARA EL FRONTEND EN REACT ---
 
-  sessions.set(transport.sessionId, { transport, server });
-
-  req.on("close", async () => {
-    sessions.delete(transport.sessionId);
-    await server.close();
-  });
-
-  // 2. Conectamos la instancia dedicada a este transporte
-  await server.connect(transport);
+// 1. Obtener todo el catálogo de becas
+app.get("/api/scholarships", async (req, res) => {
+  try {
+    const scholarships = await Scholarship.find({}).sort({ createdAt: -1 });
+    res.json(scholarships);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
 
-// Endpoint POST de mensajes
-app.post("/messages", express.text({ type: "*/*" }), async (req, res) => {
-  const sessionId = req.query.sessionId;
-  const session = sessions.get(sessionId);
+// 2. Obtener becas guardadas junto con sus notas de investigación
+app.get("/api/researcher/saved", async (req, res) => {
+  try {
+    const saved = await SavedScholarship.find({ researcherId: "default" })
+      .populate("scholarship")
+      .lean();
 
-  if (!session) {
-    res.status(404).send("Session not found");
-    return;
+    const withNotes = await Promise.all(
+      saved.map(async (item) => {
+        const notes = await ResearchNote.find({
+          researcherId: "default",
+          scholarship: item.scholarship?._id,
+        }).lean();
+        return { ...item, notes };
+      })
+    );
+
+    res.json(withNotes);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// --- RUTAS MCP (SSE) PARA CLINE / CLIENTES IA ---
+
+const transports = new Map();
+
+app.get("/sse", async (req, res) => {
+  const transport = new SSEServerTransport("/messages", res);
+  transports.set(transport.sessionId, transport);
+
+  const mcpServer = createScholarshipMcpServer();
+
+  res.on("close", () => {
+    transports.delete(transport.sessionId);
+  });
+
+  await mcpServer.connect(transport);
+});
+
+app.post("/messages", async (req, res) => {
+  const sessionId = req.query.sessionId;
+  const transport = transports.get(sessionId);
+
+  if (!transport) {
+    return res.status(404).send("Session not found");
   }
 
-  const parsedBody = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-  await session.transport.handlePostMessage(req, res, parsedBody);
+  await transport.handlePostMessage(req, res, req.body);
 });
 
-async function start() {
-  await connectDatabase();
-  app.listen(config.port, config.host, () => {
-    console.log(`MCP server running at http://${config.host}:${config.port}`);
-    console.log(`SSE endpoint: http://${config.host}:${config.port}/sse`);
-  });
+// --- ARRANQUE DEL SERVIDOR ---
+
+async function startServer() {
+  try {
+    await connectDatabase();
+    app.listen(config.port, config.host, () => {
+      console.log(`MCP server running at http://${config.host}:${config.port}`);
+      console.log(`SSE endpoint: http://${config.host}:${config.port}/sse`);
+    });
+  } catch (error) {
+    console.error("Failed to start server:", error);
+    process.exit(1);
+  }
 }
 
-start().catch(console.error);
+startServer();
