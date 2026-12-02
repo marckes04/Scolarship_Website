@@ -1,150 +1,146 @@
 import { z } from "zod";
-import { Scholarship } from "../models/Scholarship.js";
-import { SavedScholarship } from "../models/savedScolarship.js";
-import { ResearchNote } from "../models/researchNote.js";
+import {
+  searchScholarships,
+  createScholarship,
+  upsertSavedScholarship,
+  addResearchNote,
+  listSavedWithNotes,
+  listResearchNotes,
+} from "../services/scholarshipService.js";
 
 export function registerTools(server) {
-  // 1. Buscar becas (Case-Insensitive)
+  // 1. Search scholarships with flexible keyword, level, amount, and deadline filters
   server.tool(
     "search_scholarships",
-    "Search available scholarships by query, education level, or field of study",
+    "Search available scholarships by keyword, education level, field of study, minimum amount, or upcoming deadline.",
     {
-      query: z.string().optional().describe("Keywords to search in title or description"),
-      educationLevel: z.string().optional().describe("e.g. undergraduate, graduate"),
-      fieldOfStudy: z.string().optional().describe("e.g. computer science, engineering"),
+      query: z.string().optional().describe("Keywords to search in title, provider, or description"),
+      educationLevel: z.string().optional().describe("e.g. undergraduate, master, phd"),
+      fieldOfStudy: z.string().optional().describe("e.g. computer science, engineering, AI"),
+      minAmount: z.number().optional().describe("Minimum award amount in USD"),
+      urgentWithinDays: z
+        .number()
+        .optional()
+        .describe("Only return scholarships with deadlines within N days"),
     },
-    async ({ query, educationLevel, fieldOfStudy }) => {
-      const filter = {};
-
-      if (query) {
-        filter.$text = { $search: query };
-      }
-      if (educationLevel) {
-        filter.educationLevels = { $regex: new RegExp(educationLevel, "i") };
-      }
-      if (fieldOfStudy) {
-        filter.fieldsOfStudy = { $regex: new RegExp(fieldOfStudy, "i") };
-      }
-
-      const results = await Scholarship.find(filter).limit(10).lean();
-
+    async (params) => {
+      const results = await searchScholarships({ ...params, limit: 15 });
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(results, null, 2),
-          },
-        ],
+        content: [{ type: "text", text: JSON.stringify(results, null, 2) }],
       };
     }
   );
 
-  // 2. Guardar o actualizar estado de beca
+  // 2. Register a newly discovered scholarship into MongoDB
+  server.tool(
+    "create_scholarship",
+    "Add a new scholarship opportunity to the MongoDB catalog so it appears in the research dashboard.",
+    {
+      title: z.string().describe("Official scholarship title"),
+      provider: z.string().describe("Sponsoring organization or university"),
+      description: z.string().describe("Summary of eligibility and benefits"),
+      amountMin: z.number().optional().describe("Minimum award value"),
+      amountMax: z.number().optional().describe("Maximum award value"),
+      currency: z.string().optional().describe("Currency code, defaults to USD"),
+      deadline: z.string().optional().describe("ISO 8601 deadline date string, if applicable"),
+      rolling: z.boolean().optional().describe("True if accepted on a rolling basis"),
+      educationLevels: z
+        .array(z.string())
+        .optional()
+        .describe("e.g. ['undergraduate', 'master', 'phd']"),
+      fieldsOfStudy: z.array(z.string()).optional().describe("e.g. ['computer science', 'AI']"),
+      gpaMinimum: z.number().optional().describe("Minimum GPA on a 4.0 scale"),
+      applicationUrl: z.string().url().describe("Direct URL to the scholarship application"),
+    },
+    async (data) => {
+      const created = await createScholarship({
+        ...data,
+        currency: data.currency ?? "USD",
+        deadline: data.deadline ? new Date(data.deadline) : null,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(created, null, 2) }],
+      };
+    }
+  );
+
+  // 3. Save or update priority/status of a scholarship
   server.tool(
     "save_scholarship",
-    "Save a scholarship to the researcher's list with an optional priority (low, medium, high).",
+    "Save a scholarship to the researcher's tracking list or update its priority and application status.",
     {
-      scholarshipId: z.string().describe("The id of the scholarship to save"),
+      scholarshipId: z.string().describe("The MongoDB _id of the scholarship"),
       priority: z
         .enum(["low", "medium", "high"])
         .optional()
-        .describe("Priority for the saved scholarship. Defaults to medium."),
+        .describe("Priority level (low, medium, high). Defaults to medium."),
+      status: z
+        .enum(["saved", "applying", "submitted", "won", "rejected"])
+        .optional()
+        .describe("Application status. Defaults to saved."),
       researcherId: z.string().optional().describe("Researcher id. Defaults to 'default'."),
     },
-    async ({ scholarshipId, priority, researcherId }) => {
-      const rid = researcherId ?? "default";
-
-      const saved = await SavedScholarship.findOneAndUpdate(
-        { researcherId: rid, scholarship: scholarshipId },
-        { $set: { researcherId: rid, scholarship: scholarshipId, priority: priority ?? "medium" } },
-        { returnDocument: "after", upsert: true, setDefaultsOnInsert: true }
-      );
-
+    async ({ scholarshipId, priority, status, researcherId }) => {
+      const saved = await upsertSavedScholarship({
+        scholarshipId,
+        priority: priority ?? "medium",
+        status: status ?? "saved",
+        researcherId: researcherId ?? "default",
+      });
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(saved, null, 2),
-          },
-        ],
+        content: [{ type: "text", text: JSON.stringify(saved, null, 2) }],
       };
     }
   );
 
-  // 3. Agregar notas de investigación
+  // 4. Add a research note
   server.tool(
     "add_research_note",
-    "Add a research note to a scholarship for a researcher.",
+    "Attach an investigation or eligibility note to a scholarship.",
     {
-      scholarshipId: z.string().describe("The id of the scholarship to attach the note to"),
+      scholarshipId: z.string().describe("The MongoDB _id of the scholarship"),
       body: z.string().describe("The note content"),
       researcherId: z.string().optional().describe("Researcher id. Defaults to 'default'."),
     },
     async ({ scholarshipId, body, researcherId }) => {
-      const note = await ResearchNote.create({
-        researcherId: researcherId ?? "default",
-        scholarship: scholarshipId,
+      const note = await addResearchNote({
+        scholarshipId,
         body,
+        researcherId: researcherId ?? "default",
       });
-
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(note, null, 2),
-          },
-        ],
+        content: [{ type: "text", text: JSON.stringify(note, null, 2) }],
       };
     }
   );
 
-  // 4. Listar becas guardadas junto con los datos de la beca
+  // 5. List saved scholarships with full details & notes
   server.tool(
     "list_saved_scholarships",
-    "List all saved scholarships along with their full details and current priority/status.",
+    "List all saved scholarships along with their full details, status, priority, and attached notes.",
     {
       researcherId: z.string().optional().describe("Researcher id. Defaults to 'default'."),
     },
     async ({ researcherId }) => {
-      const rid = researcherId ?? "default";
-      const saved = await SavedScholarship.find({ researcherId: rid })
-        .populate("scholarship")
-        .lean();
-
+      const saved = await listSavedWithNotes(researcherId ?? "default");
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(saved, null, 2),
-          },
-        ],
+        content: [{ type: "text", text: JSON.stringify(saved, null, 2) }],
       };
     }
   );
 
-  // 5. Listar notas asociadas a una beca
+  // 6. List research notes for a specific scholarship
   server.tool(
     "list_research_notes",
     "List all research notes associated with a specific scholarship.",
     {
-      scholarshipId: z.string().describe("The id of the scholarship"),
+      scholarshipId: z.string().describe("The MongoDB _id of the scholarship"),
       researcherId: z.string().optional().describe("Researcher id. Defaults to 'default'."),
     },
     async ({ scholarshipId, researcherId }) => {
-      const filter = { scholarship: scholarshipId };
-      if (researcherId) {
-        filter.researcherId = researcherId;
-      }
-
-      const notes = await ResearchNote.find(filter).sort({ createdAt: -1 }).lean();
-
+      const notes = await listResearchNotes({ scholarshipId, researcherId });
       return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(notes, null, 2),
-          },
-        ],
+        content: [{ type: "text", text: JSON.stringify(notes, null, 2) }],
       };
     }
   );

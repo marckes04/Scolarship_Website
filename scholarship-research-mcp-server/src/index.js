@@ -4,111 +4,91 @@ import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { config } from "./config.js";
 import { connectDatabase } from "./db.js";
 import { createScholarshipMcpServer } from "./mcp/server.js";
-import { Scholarship } from "./models/Scholarship.js";
-import { SavedScholarship } from "./models/savedScolarship.js";
-import { ResearchNote } from "./models/researchNote.js";
+import {
+  searchScholarships,
+  createScholarship,
+  listSavedWithNotes,
+  upsertSavedScholarship,
+  updateSavedById,
+  deleteSavedById,
+  addResearchNote,
+  deleteResearchNoteById,
+} from "./services/scholarshipService.js";
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
 
-// --- RUTAS REST PARA EL FRONTEND EN REACT ---
+// --- REST API ROUTES FOR REACT FRONTEND ---
 
-// 1. Obtener todo el catálogo de becas
 app.get("/api/scholarships", async (req, res) => {
   try {
-    const scholarships = await Scholarship.find({}).sort({ createdAt: -1 });
+    const scholarships = await searchScholarships({ ...req.query, limit: 100 });
     res.json(scholarships);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// 2. Crear una nueva beca manualmente
 app.post("/api/scholarships", async (req, res) => {
   try {
-    const scholarship = await Scholarship.create(req.body);
+    const scholarship = await createScholarship(req.body);
     res.status(201).json(scholarship);
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
 });
 
-// 3. Obtener becas guardadas junto con sus notas de investigación
 app.get("/api/researcher/saved", async (req, res) => {
   try {
-    const saved = await SavedScholarship.find({ researcherId: "default" })
-      .populate("scholarship")
-      .sort({ updatedAt: -1 })
-      .lean();
-
-    const withNotes = await Promise.all(
-      saved.map(async (item) => {
-        const notes = await ResearchNote.find({
-          researcherId: "default",
-          scholarship: item.scholarship?._id,
-        })
-          .sort({ createdAt: -1 })
-          .lean();
-        return { ...item, notes };
-      })
-    );
-
+    const withNotes = await listSavedWithNotes("default");
     res.json(withNotes);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// 4. Guardar una beca en seguimiento (o actualizar si ya existe)
 app.post("/api/researcher/saved", async (req, res) => {
   try {
     const { scholarshipId, priority = "medium", status = "saved" } = req.body;
-    const saved = await SavedScholarship.findOneAndUpdate(
-      { researcherId: "default", scholarship: scholarshipId },
-      { priority, status },
-      { new: true, upsert: true }
-    );
+    const saved = await upsertSavedScholarship({
+      scholarshipId,
+      priority,
+      status,
+      researcherId: "default",
+    });
     res.status(201).json(saved);
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
 });
 
-// 5. Actualizar prioridad o estado de una beca guardada
 app.patch("/api/researcher/saved/:id", async (req, res) => {
   try {
-    const { priority, status } = req.body;
-    const updated = await SavedScholarship.findByIdAndUpdate(
-      req.params.id,
-      { ...(priority && { priority }), ...(status && { status }) },
-      { new: true }
-    );
+    const updated = await updateSavedById(req.params.id, req.body);
     res.json(updated);
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
 });
 
-// 6. Eliminar una beca del seguimiento
 app.delete("/api/researcher/saved/:id", async (req, res) => {
   try {
-    await SavedScholarship.findByIdAndDelete(req.params.id);
+    await deleteSavedById(req.params.id);
     res.json({ deleted: true });
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
 });
 
-// 7. Agregar una nota de investigación manual
 app.post("/api/researcher/notes", async (req, res) => {
   try {
     const { scholarshipId, body } = req.body;
-    const note = await ResearchNote.create({
-      researcherId: "default",
-      scholarship: scholarshipId,
+    const note = await addResearchNote({
+      scholarshipId,
       body,
+      researcherId: "default",
     });
     res.status(201).json(note);
   } catch (error) {
@@ -116,17 +96,16 @@ app.post("/api/researcher/notes", async (req, res) => {
   }
 });
 
-// 8. Eliminar una nota de investigación
 app.delete("/api/researcher/notes/:id", async (req, res) => {
   try {
-    await ResearchNote.findByIdAndDelete(req.params.id);
+    await deleteResearchNoteById(req.params.id);
     res.json({ deleted: true });
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
 });
 
-// --- RUTAS MCP (SSE) PARA CLINE / CLIENTES IA ---
+// --- MCP ROUTES (SSE) FOR CLINE / AI CLIENTS ---
 
 const transports = new Map();
 
@@ -154,7 +133,7 @@ app.post("/messages", async (req, res) => {
   await transport.handlePostMessage(req, res, req.body);
 });
 
-// --- ARRANQUE DEL SERVIDOR ---
+// --- SERVER STARTUP ---
 
 async function startServer() {
   try {
